@@ -24,7 +24,10 @@ public record CaptureSpec(
     bool Region = false,
     bool TextQuality = false, // 文字をくっきり（動きは少しにじんでもよい）
     bool Hevc = false,        // H.265 で送る（相手が再生できるときだけ）
-    double Contrast = 1.0);   // コントラスト（1.0 = そのまま。変えるときは CPU で処理する）
+    double Contrast = 1.0,    // コントラスト（1.0 = そのまま。変えるときは CPU で処理する）
+    bool DrawMouse = true,    // 矢印を絵に入れる（タブレットで大きな矢印を出すときは入れない）
+    int Cvd = 0,              // 色の見分けを助ける（0 なし / 1 赤 / 2 緑 / 3 青）
+    bool LowLatency = false); // 遅れ最優先（先読みなし・キーフレームを短く）
 
 /// <summary>
 /// ffmpeg で画面を撮って H.264 にする。
@@ -105,7 +108,7 @@ public sealed class Capture : IDisposable
     }
 
     // キーフレームは 2 秒ごと（届かなかった絵があっても 2 秒で直る）
-    private static int Gop(CaptureSpec s) => s.Fps * 2;
+    private static int Gop(CaptureSpec s) => s.LowLatency ? Math.Max(10, s.Fps / 2) : s.Fps * 2;
 
     /// <summary>うまく動く圧縮方式を探して始める。だめなら false</summary>
     public bool Start()
@@ -150,10 +153,10 @@ public sealed class Capture : IDisposable
         }
         var (adapter, output) = dx.Value;
         var scale = Spec.OutWidth != Spec.SourceWidth || Spec.OutHeight != Spec.SourceHeight
-                    || Math.Abs(Spec.Contrast - 1.0) > 0.01;
+                    || Math.Abs(Spec.Contrast - 1.0) > 0.01 || Spec.Cvd > 0;
 
         // dup_frames=0：画面が変わらないときは絵を出さない（送る量・タブレットの電池を節約）
-        var filter = new StringBuilder($"ddagrab=output_idx={output}:framerate={Spec.Fps}:draw_mouse=1:dup_frames={(Spec.SkipStatic ? 0 : 1)}");
+        var filter = new StringBuilder($"ddagrab=output_idx={output}:framerate={Spec.Fps}:draw_mouse={(Spec.DrawMouse ? 1 : 0)}:dup_frames={(Spec.SkipStatic ? 0 : 1)}");
         // 画面の一部だけ撮る（ウィンドウ・選んだ範囲）
         if (Spec.Region)
             filter.Append($":offset_x={Spec.OffsetX}:offset_y={Spec.OffsetY}:video_size={Spec.SourceWidth}x{Spec.SourceHeight}");
@@ -162,6 +165,7 @@ public sealed class Capture : IDisposable
                           (Math.Abs(Spec.Contrast - 1.0) > 0.01
                               ? $",eq=contrast={Spec.Contrast.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)}"
                               : "") +
+                          CvdFilter(Spec.Cvd) +
                           ",format=nv12");
         else if (!enc.GpuFrames)
             filter.Append(enc.Name.StartsWith("qsv")
@@ -428,4 +432,13 @@ public sealed class Capture : IDisposable
         _stopping = true;
         lock (_lock) KillProcess();
     }
+
+    /// <summary>色の見分けを助ける変換（daltonize。見分けにくい色の差を、見分けやすい色の差に移す）</summary>
+    private static string CvdFilter(int cvd) => cvd switch
+    {
+        1 => ",colorchannelmixer=rr=1:rg=0:rb=0:gr=0.509:gg=0.491:gb=0:br=0.617:bg=-0.617:bb=1",
+        2 => ",colorchannelmixer=rr=1:rg=0:rb=0:gr=0.202:gg=0.798:gb=0:br=0.517:bg=-0.517:bb=1",
+        3 => ",colorchannelmixer=rr=1:rg=0:rb=0:gr=-0.042:gg=1.042:gb=0:br=1.010:bg=-1.010:bb=1",
+        _ => "",
+    };
 }

@@ -78,7 +78,7 @@ public class AppSettings
     /// <summary>起動したら右下のアイコンにしまう（Windows 起動時の自動起動のとき）</summary>
     public bool StartInTray { get; set; } = true;
     /// <summary>タブレットを USB で挿したら自動で接続する</summary>
-    public bool AutoConnectUsb { get; set; } = false;
+    public bool AutoConnectUsb { get; set; } = true;
     /// <summary>PC の音もタブレットで鳴らす</summary>
     public bool AudioToTablet { get; set; } = false;
     /// <summary>仮想ディスプレイの拡大率（文字の大きさ）をタブレットに合わせる</summary>
@@ -129,6 +129,12 @@ public class AppSettings
     public bool RescueWindows { get; set; } = true;
     /// <summary>タブレットごとに窓の並びを覚えて、次につないだら戻す</summary>
     public bool RememberWindows { get; set; } = true;
+    /// <summary>PC をロックしたら、タブレットの画面も隠す</summary>
+    public bool HideOnLock { get; set; } = true;
+    /// <summary>ソフトごとの画質（「ソフト名=text」「ソフト名=motion」の行）。前に出ているソフトで切り替える</summary>
+    public List<string> AppQualityRules { get; set; } = new() { "vlc=motion", "mpc-hc64=motion", "WINWORD=text", "EXCEL=text", "notepad=text", "Code=text" };
+    /// <summary>かんたん表示（よく使う設定だけ出す）</summary>
+    public bool SimpleView { get; set; } = false;
     /// <summary>H.265 で送る（グラボとタブレットが対応しているとき）</summary>
     public bool UseHevc { get; set; } = true;
     /// <summary>うまく動いた H.265 の圧縮方式</summary>

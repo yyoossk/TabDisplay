@@ -51,6 +51,43 @@ public sealed class Server : IDisposable
     public bool AnyWantsNotify => Snapshot().Any(s => s.WantsNotify);
 
     private bool _asleep;
+    private volatile bool _locked;
+    private string _lastFgProcess = "";
+
+    /// <summary>PC をロックした／解いた（ロック中はタブレットの画面を隠す）</summary>
+    public void SetLocked(bool on)
+    {
+        if (!_settings.HideOnLock && on) return;
+        _locked = on;
+        foreach (var s in Snapshot()) s.SendSleep(on);
+        if (!on) _asleep = false;
+    }
+
+    /// <summary>前に出ているソフトに合わせて画質を切り替える（決まりがあるソフトだけ）</summary>
+    private void AppQualityTick(List<Session> list)
+    {
+        if (list.Count == 0 || _settings.AppQualityRules.Count == 0) return;
+        var name = Win.ProcessOf(Win.GetForegroundWindow());
+        if (name.Length == 0 || name == _lastFgProcess) return;
+        _lastFgProcess = name;
+        QualityMode? q = null;
+        foreach (var rule in _settings.AppQualityRules)
+        {
+            var kv = rule.Split('=', 2);
+            if (kv.Length != 2 || !kv[0].Trim().Equals(name, StringComparison.OrdinalIgnoreCase)) continue;
+            q = kv[1].Trim().ToLowerInvariant() switch { "text" => QualityMode.Text, "motion" => QualityMode.Motion, _ => null };
+        }
+        foreach (var s in list)
+        {
+            if (s.AppQuality == q) continue;
+            s.AppQuality = q;
+            if (s.QualityFromTablet == null)
+            {
+                Log.Write($"{s.TabletName}: app {name} -> quality {q?.ToString() ?? "default"}");
+                RequestLayout(s);
+            }
+        }
+    }
 
     /// <summary>PC が使われていない間は、タブレットの画面を消す</summary>
     private void SleepTick(List<Session> list)
@@ -62,7 +99,7 @@ public sealed class Server : IDisposable
             _asleep = true;
             foreach (var s in list) s.SendSleep(true);
         }
-        else if (_asleep && idle.TotalSeconds < 3)
+        else if (_asleep && !_locked && idle.TotalSeconds < 3)
         {
             _asleep = false;
             foreach (var s in list) s.SendSleep(false);
@@ -186,7 +223,8 @@ public sealed class Server : IDisposable
             var (type, data) = Protocol.Read(stream);
             if (type != Protocol.T_HELLO) return;
             var hello = Protocol.Json(data);
-            if ((string?)hello["token"] != _settings.Token)
+            var guestUntil = GuestPass.Expiry((string?)hello["token"]);
+            if ((string?)hello["token"] != _settings.Token && guestUntil == null)
             {
                 Log.Write("token mismatch from " + c.Client.RemoteEndPoint);
                 stream.Write(Protocol.Pack(Protocol.P_ERROR, new JsonObject { ["e"] = "token" }));
@@ -199,9 +237,19 @@ public sealed class Server : IDisposable
                 stream.Write(Protocol.Pack(Protocol.P_ERROR, new JsonObject { ["e"] = "pin" }));
                 return;
             }
+            // 締め出したタブレット
+            var helloId = (string?)hello["id"] ?? "";
+            if (helloId.Length > 0 && KnownTablets.IsBlocked(helloId))
+            {
+                Log.Write("blocked tablet " + helloId);
+                stream.Write(Protocol.Pack(Protocol.P_ERROR, new JsonObject { ["e"] = "blocked" }));
+                return;
+            }
             c.ReceiveTimeout = 0;
 
             s = new Session(this, c, stream, hello);
+            s.GuestUntil = guestUntil;
+            if (guestUntil == null) KnownTablets.Seen(s.Id, s.TabletName, s.IsUsb);
             List<Session> replaced;
             lock (_lock)
             {
@@ -231,6 +279,13 @@ public sealed class Server : IDisposable
             if (s != null)
             {
                 s.Close();
+                // つないだ時間の記録
+                if ((DateTime.Now - s.StartedAt).TotalSeconds >= 3)
+                    ConnLog.Add(new ConnLog.Entry
+                    {
+                        Name = s.TabletName, Start = s.StartedAt, End = DateTime.Now, Usb = s.IsUsb,
+                        AvgLatencyMs = s.AvgLatency, Guest = s.GuestUntil != null,
+                    });
                 bool removed;
                 int left;
                 lock (_lock)
@@ -238,6 +293,7 @@ public sealed class Server : IDisposable
                     removed = _sessions.Remove(s);
                     left = _sessions.Count;
                 }
+                try { Annotation.EndFor(s); } catch { }
                 s.StopCapture();
                 s.StopAudio();
                 s.StopDevices();
@@ -273,6 +329,9 @@ public sealed class Server : IDisposable
     {
         foreach (var s in Snapshot()) s.Close();
     }
+
+    /// <summary>つないでいるタブレット（画面に出す用）</summary>
+    internal List<Session> Sessions => Snapshot();
 
     private List<Session> Snapshot()
     {
@@ -564,6 +623,7 @@ public sealed class Server : IDisposable
             }
             var sb = new StringBuilder();
             SleepTick(list);
+            AppQualityTick(list);
             // 使用時間・通信量の記録（つないでいる間）
             if (list.Count > 0)
             {
@@ -638,6 +698,26 @@ internal sealed class Session
     public bool CanHevc;
     /// <summary>コントラスト（1.0 = そのまま）。タブレットの設定</summary>
     public double Contrast = 1.0;
+    /// <summary>ゲスト用 QR でつないだときの期限</summary>
+    public DateTime? GuestUntil;
+    /// <summary>回線が細いときに下げる解像度の割合（1.0 / 0.75 / 0.5）</summary>
+    public double ResScale = 1.0;
+    private long _resChangedAt, _resTroubleTicks, _resGoodSince;
+    /// <summary>タブレットで大きな矢印を出す（絵には矢印を入れず、位置だけ送る）</summary>
+    public volatile bool BigCursor;
+    /// <summary>色の見分けを助ける（0 なし / 1 赤 / 2 緑 / 3 青）</summary>
+    public int Cvd;
+    /// <summary>遅れ最優先モード</summary>
+    public bool LowLatency;
+    /// <summary>前に出ているソフトに合わせた画質（null = 決まりなし）</summary>
+    public QualityMode? AppQuality;
+    public readonly DateTime StartedAt = DateTime.Now;
+    public bool IsUsb;
+    /// <summary>タブレットの電池（-1 = 分からない）</summary>
+    public volatile int Battery = -1;
+    public volatile bool Charging;
+    private long _latSum, _latCount;
+    public int AvgLatency => _latCount == 0 ? 0 : (int)(_latSum / _latCount);
     /// <summary>省電力モード（タブレットの電池が少ない・熱いとき、タブレットで「はい」を選んだら）</summary>
     public volatile bool PowerSave;
     /// <summary>タブレットから選んだ画質の方針（null = PC の設定のまま）</summary>
@@ -681,12 +761,16 @@ internal sealed class Session
         _stream = stream;
         TabletName = (string?)hello["name"] ?? "Tablet";
         Id = (string?)hello["id"] ?? Guid.NewGuid().ToString();
+        IsUsb = client.Client.RemoteEndPoint is System.Net.IPEndPoint ep && System.Net.IPAddress.IsLoopback(ep.Address);
         TabW = Server.Even((int?)hello["w"] ?? 1920);
         TabH = Server.Even((int?)hello["h"] ?? 1080);
         Dpi = (int?)hello["dpi"] ?? 160;
         InputOnly = (bool?)hello["inputOnly"] ?? false;
         CanHevc = (bool?)hello["hevc"] ?? false;
         Contrast = (double?)hello["contrast"] ?? 1.0;
+        BigCursor = (bool?)hello["bigCursor"] ?? false;
+        Cvd = (int?)hello["cvd"] ?? 0;
+        LowLatency = (bool?)hello["lowLatency"] ?? false;
         WantsNotify = (bool?)hello["notify"] ?? false;
         CurrentMbps = _settings.BitrateMbps;
         _lastRateChange = Environment.TickCount64;
@@ -706,6 +790,15 @@ internal sealed class Session
         _server.RaiseStatus("st_connected", TabletName);
         new Thread(SendLoop) { IsBackground = true, Name = "send", Priority = ThreadPriority.AboveNormal }.Start();
         UpdateAudio();
+        if (BigCursor) StartCursorLoop();
+        // PC を起こすための情報（Wake-on-LAN）
+        Send(Protocol.Pack(Protocol.P_PCINFO, new JsonObject
+        {
+            ["name"] = Environment.MachineName,
+            ["macs"] = new JsonArray(NetInfo.Macs().Select(m => (JsonNode)m).ToArray()),
+        }));
+        // 配った設定がまだ届いていなければ送る（ゲストには送らない）
+        if (GuestUntil == null) TabletSettings.SendIfNewer(this);
 
         while (!_closed)
         {
@@ -713,7 +806,38 @@ internal sealed class Session
             switch (type)
             {
                 case Protocol.T_INPUT:
-                    InputInjector.Handle(_target, Protocol.Json(data));
+                {
+                    var j = Protocol.Json(data);
+                    var k = (string?)j["k"];
+                    // 窓の行き来（タブレットのボタンから）
+                    if (k == "win_to_pc" || k == "win_to_tab")
+                    {
+                        var fg = Win.GetForegroundWindow();
+                        var dest = k == "win_to_pc"
+                            ? Screen.PrimaryScreen
+                            : Screen.AllScreens.FirstOrDefault(x => x.DeviceName == _target?.DeviceName);
+                        if (fg != IntPtr.Zero && dest != null) Win.MoveTo(fg, dest);
+                        break;
+                    }
+                    InputInjector.Handle(_target, j);
+                    break;
+                }
+                case Protocol.T_SETTINGS:
+                {
+                    // 「このタブレットの設定を配る」で届いた設定
+                    var j = Protocol.Json(data);
+                    TabletSettings.Store((string?)j["settings"] ?? "", _server);
+                    break;
+                }
+                case Protocol.T_SETTINGS_OK:
+                {
+                    var j = Protocol.Json(data);
+                    KnownTablets.SetSettingsVersion(Id, (long?)j["v"] ?? 0);
+                    Log.Write($"{TabletName}: settings v{(long?)j["v"]} applied");
+                    break;
+                }
+                case Protocol.T_ANNOT:
+                    Annotation.Handle(this, Protocol.Json(data));
                     break;
                 case Protocol.T_SIZE:
                 {
@@ -750,6 +874,15 @@ internal sealed class Session
                     Fps = (int?)j["fps"] ?? 0;
                     Lat = (int?)j["lat"] ?? 0;
                     Rtt = (int?)j["rtt"] ?? 0;
+                    if (Lat > 0) { _latSum += Lat; _latCount++; }
+                    if (j["bat"] != null) { Battery = (int?)j["bat"] ?? -1; Charging = (bool?)j["chg"] ?? false; }
+                    // ゲストの期限が来たら切る
+                    if (GuestUntil != null && DateTime.Now > GuestUntil)
+                    {
+                        Log.Write($"guest {TabletName}: expired");
+                        Send(Protocol.Pack(Protocol.P_ERROR, new JsonObject { ["e"] = "guest_expired" }));
+                        Close();
+                    }
                     break;
                 }
                 case Protocol.T_OPTS:
@@ -779,6 +912,14 @@ internal sealed class Session
                         };
                         if (q != QualityFromTablet) { QualityFromTablet = q; restart = true; }
                     }
+                    if (j["bigCursor"] != null && (bool?)j["bigCursor"] != BigCursor)
+                    {
+                        BigCursor = (bool?)j["bigCursor"] ?? false;
+                        restart = true;
+                        if (BigCursor) StartCursorLoop();
+                    }
+                    if (j["cvd"] != null && (int?)j["cvd"] != Cvd) { Cvd = (int?)j["cvd"] ?? 0; restart = true; }
+                    if (j["lowLatency"] != null && (bool?)j["lowLatency"] != LowLatency) { LowLatency = (bool?)j["lowLatency"] ?? false; restart = true; }
                     if (restart)
                     {
                         if (PowerSave) CurrentMbps = Math.Min(CurrentMbps, MaxMbps);
@@ -988,7 +1129,7 @@ internal sealed class Session
     }
 
     /// <summary>文字をくっきりにするか（画質の方針）</summary>
-    private bool TextQualityNow => (QualityFromTablet ?? _settings.Quality) switch
+    private bool TextQualityNow => (QualityFromTablet ?? AppQuality ?? _settings.Quality) switch
     {
         QualityMode.Text => true,
         QualityMode.Motion => false,
@@ -1026,9 +1167,15 @@ internal sealed class Session
                     catch (Exception e) { Log.Write("windows: " + e.Message); }
                 });
             }
+            if (ResScale < 0.99)
+            {
+                outW = Server.Even((int)(outW * ResScale));
+                outH = Server.Even((int)(outH * ResScale));
+            }
             var spec = new CaptureSpec(target.DeviceName, target.Width, target.Height, outW, outH,
                 FpsNow, Math.Clamp(CurrentMbps, 1, MaxMbps), _settings.SkipStatic,
-                offX, offY, region, TextQualityNow, _settings.UseHevc && CanHevc, Contrast);
+                offX, offY, region, TextQualityNow, _settings.UseHevc && CanHevc, Contrast,
+                !BigCursor, Cvd, LowLatency);
             var cap = new Capture(spec, _settings);
             cap.Config += (w, h, codec, vps, sps, pps) =>
             {
@@ -1158,6 +1305,30 @@ internal sealed class Session
         if (trouble) _lastTrouble = now;
         if (now - _lastRateChange < 6000) return;
 
+        // ビットレートを下げきっても苦しいときは、解像度も下げる（1.0 → 0.75 → 0.5）。30 秒問題がなければ戻す
+        if (trouble && CurrentMbps <= 2) _resTroubleTicks++; else if (!trouble) _resTroubleTicks = 0;
+        if (!trouble && _resGoodSince == 0) _resGoodSince = now;
+        if (trouble) _resGoodSince = 0;
+        if (_resTroubleTicks >= 1 && ResScale > 0.5 && now - _resChangedAt > 10000)
+        {
+            ResScale = ResScale > 0.8 ? 0.75 : 0.5;
+            _resChangedAt = now;
+            _lastRateChange = now;
+            _resTroubleTicks = 0;
+            Log.Write($"{TabletName}: resolution scale -> {ResScale}");
+            _server.RequestLayout(this);
+            return;
+        }
+        if (ResScale < 0.99 && _resGoodSince != 0 && now - _resGoodSince > 30000 && now - _resChangedAt > 30000)
+        {
+            ResScale = ResScale < 0.6 ? 0.75 : 1.0;
+            _resChangedAt = now;
+            _lastRateChange = now;
+            Log.Write($"{TabletName}: resolution scale -> {ResScale}");
+            _server.RequestLayout(this);
+            return;
+        }
+
         int next = CurrentMbps;
         if (trouble) next = Math.Max(2, CurrentMbps * 7 / 10);
         else if (now - _lastTrouble > 10000 && Lat < 60 && CurrentMbps < _settings.BitrateMbps)
@@ -1168,6 +1339,36 @@ internal sealed class Session
         CurrentMbps = next;
         _lastRateChange = now;
         _server.RequestLayout(this);
+    }
+
+    private Thread? _cursorThread;
+
+    /// <summary>大きな矢印用：PC の矢印の位置を送る（変わったときだけ、1 秒 60 回まで）</summary>
+    private void StartCursorLoop()
+    {
+        if (_cursorThread != null) return;
+        _cursorThread = new Thread(() =>
+        {
+            double lx = -2, ly = -2;
+            while (!_closed && BigCursor)
+            {
+                Thread.Sleep(16);
+                var t = _target;
+                if (t == null) continue;
+                var p = Cursor.Position;
+                double x = -1, y = -1;
+                if (p.X >= t.X && p.Y >= t.Y && p.X < t.X + t.Width && p.Y < t.Y + t.Height)
+                {
+                    x = (double)(p.X - t.X) / t.Width;
+                    y = (double)(p.Y - t.Y) / t.Height;
+                }
+                if (Math.Abs(x - lx) < 0.0005 && Math.Abs(y - ly) < 0.0005) continue;
+                lx = x; ly = y;
+                Send(Protocol.Pack(Protocol.P_CURSOR, new JsonObject { ["x"] = Math.Round(x, 4), ["y"] = Math.Round(y, 4) }));
+            }
+            _cursorThread = null;
+        }) { IsBackground = true, Name = "cursor" };
+        _cursorThread.Start();
     }
 
     private void SendLoop()
@@ -1211,7 +1412,7 @@ internal sealed class Session
 
     private void SendStatus(string s) => Send(Protocol.Pack(Protocol.P_STATUS, new JsonObject { ["s"] = s }));
 
-    private void Send(byte[] buf)
+    internal void Send(byte[] buf)
     {
         if (_closed) return;
         try

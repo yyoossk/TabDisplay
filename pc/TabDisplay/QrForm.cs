@@ -7,8 +7,10 @@ namespace TabDisplay;
 /// <summary>Wi-Fi 接続用の QR コードを出す窓</summary>
 public sealed class QrForm : Form
 {
-    public QrForm(AppSettings s)
+    /// <param name="guestToken">ゲスト用（期限つき）の合言葉。null ならふつうの QR</param>
+    public QrForm(AppSettings s, string? guestToken = null, DateTime? until = null)
     {
+        var token = guestToken ?? s.Token;
         Load += (_, _) => Theme.Apply(this); // 見た目（theme.json で差し替え）
         Text = L.T("qr_title");
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -37,7 +39,7 @@ public sealed class QrForm : Form
         // tabdisplay://connect?h=IP1,IP2&p=38500&t=合言葉&f=証明書の指紋&n=PC名
         var url = "tabdisplay://connect?h=" + string.Join(",", ips) +
                   "&p=" + s.Port +
-                  "&t=" + s.Token +
+                  "&t=" + token +
                   "&f=" + CertStore.Fingerprint +
                   "&n=" + Uri.EscapeDataString(Environment.MachineName);
 
@@ -52,6 +54,16 @@ public sealed class QrForm : Form
         };
         col.Controls.Add(pic);
         col.Controls.Add(new Label { Text = L.T("qr_help"), AutoSize = true, MaximumSize = new Size(420, 0) });
+        if (guestToken != null)
+        {
+            Text = L.T("guest_title");
+            col.Controls.Add(new Label
+            {
+                Text = string.Format(L.T("guest_until"), until?.ToString("HH:mm")),
+                AutoSize = true, MaximumSize = new Size(420, 0), Font = new Font(Font, FontStyle.Bold),
+            });
+            return; // ブラウザー用はゲストでは出さない
+        }
         col.Controls.Add(new Label
         {
             Text = Environment.MachineName + "  " + string.Join(" / ", ips.Select(ip => ip + ":" + s.Port)),

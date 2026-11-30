@@ -40,6 +40,14 @@ public static class Win
 
     public record WindowItem(IntPtr Handle, string Title, string Process);
 
+    /// <summary>窓のソフトの名前（chrome など。分からなければ空）</summary>
+    public static string ProcessOf(IntPtr h)
+    {
+        if (h == IntPtr.Zero) return "";
+        GetWindowThreadProcessId(h, out var pid);
+        try { return System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; } catch { return ""; }
+    }
+
     /// <summary>タスクバーに出るようなふつうのウィンドウの一覧</summary>
     public static List<WindowItem> List()
     {

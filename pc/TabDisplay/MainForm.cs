@@ -17,6 +17,30 @@ public sealed class MainForm : Form
     private readonly Button _btnWifi = new();
     private readonly Button _btnDisconnect = new();
     private readonly System.Windows.Forms.Timer _usbTimer = new() { Interval = 3000 };
+    private readonly System.Windows.Forms.Timer _batteryTimer = new() { Interval = 5000 };
+    private ToolStripMenuItem? _trayBattery;
+
+    private void UpdateTrayBattery()
+    {
+        var list = _server.Sessions.Where(x => x.Battery >= 0).ToList();
+        var text = string.Join("  ", list.Select(x => $"{x.TabletName} {x.Battery}%{(x.Charging ? "⚡" : "")}"));
+        var tip = "TabDisplay" + (text.Length > 0 ? " - " + text : "");
+        _tray.Text = tip.Length > 127 ? tip[..127] : tip;
+        if (_trayBattery != null)
+        {
+            _trayBattery.Text = text.Length > 0 ? L.T("tray_battery") + "  " + text : L.T("tray_battery") + "  -";
+            _trayBattery.Visible = text.Length > 0;
+        }
+        // 電池が少ないタブレットがあれば 1 回だけ知らせる
+        foreach (var x in list.Where(x => x.Battery <= 15 && !x.Charging))
+        {
+            if (_lowWarned.Add(x.Id))
+                _tray.ShowBalloonTip(4000, "TabDisplay", string.Format(L.T("tray_battery_low"), x.TabletName, x.Battery), ToolTipIcon.Warning);
+        }
+        foreach (var x in list.Where(x => x.Charging || x.Battery > 30)) _lowWarned.Remove(x.Id);
+    }
+
+    private readonly HashSet<string> _lowWarned = new();
     private readonly EventWaitHandle _showEvent;
     private bool _exiting;
     private bool _startHidden;
@@ -133,6 +157,16 @@ public sealed class MainForm : Form
         _usbTimer.Tick += (_, _) => AutoUsbTick();
         _usbTimer.Start();
 
+        // PC をロックしたら、タブレットの画面も隠す
+        Microsoft.Win32.SystemEvents.SessionSwitch += (_, e) =>
+        {
+            if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock) _server.SetLocked(true);
+            else if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock) _server.SetLocked(false);
+        };
+        // タブレットの電池残量をトレイに出す
+        _batteryTimer.Tick += (_, _) => UpdateTrayBattery();
+        _batteryTimer.Start();
+
         // 2 つ目の起動から「窓を出して」と頼まれたら出す
         _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ShowEventName);
         new Thread(() =>
@@ -216,8 +250,28 @@ public sealed class MainForm : Form
         _btnDisconnect.AutoSize = true;
         _btnDisconnect.Enabled = false;
         _btnDisconnect.Click += (_, _) => _server.Disconnect();
-        buttons.Controls.AddRange(new Control[] { _btnUsb, _btnWifi, _btnDisconnect });
+        var help = new Button { Text = L.T("btn_help"), AutoSize = true };
+        help.Click += (_, _) => { using var f = new HelpForm(); f.ShowDialog(this); };
+        buttons.Controls.AddRange(new Control[] { _btnUsb, _btnWifi, _btnDisconnect, help });
         Row(buttons);
+        // かんたん表示：「映す」「つなぐ」のタブだけ出す
+        var simple = new CheckBox { Text = L.T("chk_simple"), AutoSize = true, Checked = _s.SimpleView };
+        var advancedPages = new[] { (TabPage)tInput.Parent!, (TabPage)tOther.Parent! };
+        void ApplySimple()
+        {
+            foreach (var page in advancedPages)
+            {
+                if (_s.SimpleView) tabs.TabPages.Remove(page);
+                else if (!tabs.TabPages.Contains(page))
+                {
+                    if (page == advancedPages[0]) tabs.TabPages.Insert(Math.Min(1, tabs.TabPages.Count), page);
+                    else tabs.TabPages.Add(page);
+                }
+            }
+        }
+        simple.CheckedChanged += (_, _) => { _s.SimpleView = simple.Checked; _s.Save(); ApplySimple(); };
+        Row(simple);
+        ApplySimple();
 
         p = tShow;
         // 表示のしかた
@@ -358,6 +412,9 @@ public sealed class MainForm : Form
         var remember = new CheckBox { Text = L.T("chk_remember_windows"), AutoSize = true, Checked = _s.RememberWindows };
         remember.CheckedChanged += (_, _) => { _s.RememberWindows = remember.Checked; _s.Save(); };
         Row(remember);
+        var hideLock = new CheckBox { Text = L.T("chk_hide_lock"), AutoSize = true, Checked = _s.HideOnLock };
+        hideLock.CheckedChanged += (_, _) => { _s.HideOnLock = hideLock.Checked; _s.Save(); };
+        Row(hideLock);
 
         // タブレットのカメラ・マイク（いちばん先につないだタブレット）
         var cam = new CheckBox { Text = L.T("chk_camera"), AutoSize = true, Checked = _s.TabletCamera };
@@ -532,6 +589,19 @@ public sealed class MainForm : Form
                     $"{r.day}   {(int)r.time.TotalHours}:{r.time.Minutes:00}   {Usage.Bytes(r.bytes)}"));
             MessageBox.Show(this, L.T("usage_head") + Environment.NewLine + Environment.NewLine + text, L.T("btn_usage"));
         }));
+        tools.Controls.Add(Btn("btn_tablets", () => { using var f = new TabletsForm(_server); f.ShowDialog(this); }));
+        tools.Controls.Add(Btn("btn_connlog", () => { using var f = new ConnLogForm(); f.ShowDialog(this); }));
+        tools.Controls.Add(Btn("btn_guest", ShowGuestQr));
+        tools.Controls.Add(Btn("btn_distribute", () => { using var f = new DistributeForm(_server); f.ShowDialog(this); }));
+        tools.Controls.Add(Btn("btn_app_quality", () =>
+        {
+            var text = TextPrompt.Ask(this, L.T("btn_app_quality"), L.T("app_quality_help"), string.Join(", ", _s.AppQualityRules));
+            if (text == null) return;
+            _s.AppQualityRules = text.Split(new[] { ',', '\n', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Where(x => x.Contains('=')).ToList();
+            _s.Save();
+        }));
+        tools.Controls.Add(Btn("btn_call", () => CallTablets()));
         tools.Controls.Add(Btn("btn_install_app", () => InstallApp()));
         tools.Controls.Add(Btn("btn_install_driver", InstallDriver));
         tools.Controls.Add(Btn("btn_uninstall_driver", UninstallDriver));
@@ -901,10 +971,31 @@ public sealed class MainForm : Form
     // ---------- トレイ ----------
 
     /// <summary>右下のアイコンのメニュー：窓を開かなくても、ふだんの操作は全部ここでできる</summary>
+    /// <summary>ゲスト用の QR（1 時間だけ使える合言葉）</summary>
+    private void ShowGuestQr()
+    {
+        var until = DateTime.Now.AddHours(1);
+        var token = GuestPass.Create(until - DateTime.Now);
+        using var f = new QrForm(_s, token, until);
+        f.ShowDialog(this);
+    }
+
+    /// <summary>タブレットを呼ぶ：USB は挿してあればアプリを開き、Wi-Fi は待っているタブレットに声をかける</summary>
+    private void CallTablets()
+    {
+        lock (_autoSerials) _autoSerials.Clear();
+        ConnectUsb(true);
+        Task.Run(() => TabletCaller.Call(_s));
+        _status.Text = L.T("call_sent");
+    }
+
     private void BuildTrayMenu(ContextMenuStrip m)
     {
         m.Items.Add(L.T("tray_open"), null, (_, _) => ShowFromTray());
+        _trayBattery = new ToolStripMenuItem(L.T("tray_battery")) { Enabled = false, Visible = false };
+        m.Items.Add(_trayBattery);
         m.Items.Add(new ToolStripSeparator());
+        m.Items.Add(L.T("btn_call"), null, (_, _) => CallTablets());
         m.Items.Add(L.T("btn_connect_usb"), null, (_, _) => ConnectUsb(false));
         m.Items.Add(L.T("btn_wifi"), null, (_, _) => { ShowFromTray(); new QrForm(_s).ShowDialog(this); });
         m.Items.Add(L.T("btn_send_files"), null, (_, _) =>
@@ -987,6 +1078,7 @@ public sealed class MainForm : Form
     {
         _exiting = true;
         _usbTimer.Stop();
+        _batteryTimer.Stop();
         _notify?.Dispose();
         CameraBridge.Shutdown();
         Usage.Save();

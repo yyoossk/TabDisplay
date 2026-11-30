@@ -124,12 +124,13 @@ public static class VirtualDisplay
             var sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < 20000)
             {
-                Thread.Sleep(300);
+                // 早く気づけるように細かく見る（つながるまでを短く）
+                Thread.Sleep(100);
                 now = Displays.FindVirtuals();
                 if (now.Count >= n) break;
             }
             if (now.Count < n) return null;
-            Thread.Sleep(500);
+            Thread.Sleep(250);
         }
         var names = now.Take(n).Select(d => d.DeviceName).ToList();
         for (int i = 0; i < n; i++) Displays.SetMode(names[i], sizes[i].w, sizes[i].h, hz);
