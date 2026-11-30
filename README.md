@@ -72,6 +72,10 @@ Android タブレットを Windows PC のセカンドモニターにするソフ
 - PC: `%APPDATA%\TabDisplay\theme.json`（またはアプリと同じフォルダー）に、例えば `{"FontName":"Meiryo UI","FontSize":10,"Back":"#202124","Fore":"#E8EAED","Dim":"#9AA0A6","Accent":"#1E88E5"}` と書くと、窓の色と文字が変わる
 - タブレット: `android/app/src/main/res/values/theme_colors.xml` の色・ボタンの大きさを変えてビルドする
 
+## 言葉（翻訳）
+- 訳は `translations/言葉.txt`（`[a]` がタブレット、`[p]` が PC）。書きかえたら `python3 translations/build.py` を動かすと、タブレットの `values-*/strings.xml` と PC の `lang/*.json` ができる
+- 訳していない文言は英語で出る
+
 ## 自動テスト
 - PC: `TabDisplay.exe --selftest`（結果は `%APPDATA%\TabDisplay\selftest.txt`）
 - タブレット: `./gradlew testDebugUnitTest`
