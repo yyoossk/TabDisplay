@@ -164,6 +164,7 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
         }
         root.addView(statsView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
+        setupExtras()
         // キーボードを出すボタン（右下・半透明）と、見えない入力欄
         keyView = KeyInputView(this) { k, v -> sendKeyInput(k, v) }
         root.addView(keyView, FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START))
@@ -252,11 +253,13 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
     }
 
     private fun handleIntent(i: Intent?) {
-        val t = Target.fromAdbIntent(i) ?: target
-        if (t == null) {
+        val t0 = Target.fromAdbIntent(i) ?: target
+        if (t0 == null) {
             finish()
             return
         }
+        // USB のとき：抜けたら同じ PC に Wi-Fi でつなぎ直せるよう、前に Wi-Fi でつないだ IP も持っておく
+        val t = if (t0.usb && t0.wifiHosts.isEmpty()) t0.copy(wifiHosts = prefs.wifiHostsFor(t0.token)) else t0
         if (conn != null && t == target && !conn!!.isClosed) return
         conn?.close()
         target = t
@@ -368,6 +371,14 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
             R.string.quality_menu to { chooseQuality() },
             (if (powerSave) R.string.power_off else R.string.power_on) to { setPowerSave(!powerSave, true) },
             R.string.check_menu to { runCheck() },
+            R.string.voice_menu to { startVoice() },
+            R.string.hw_menu to { sideScroll.visibility = View.GONE; Handwriting(this) { sendText(it) }.show() },
+            R.string.annot_menu to { startAnnotate() },
+            R.string.panel_menu to { openPanel() },
+            R.string.lock_menu to { setTouchLock(true) },
+            R.string.win_to_pc to { conn?.post(Protocol.T_INPUT, JSONObject().put("k", "win_to_pc")); Unit },
+            R.string.win_to_tab to { conn?.post(Protocol.T_INPUT, JSONObject().put("k", "win_to_tab")); Unit },
+            R.string.wake_menu to { wakePc() },
             (if (recorder != null) R.string.rec_stop else R.string.rec_start) to { toggleRecording() },
         )) {
             sideBar.addView(TextView(this).apply {
@@ -569,6 +580,12 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_VOICE) {
+            if (resultCode == RESULT_OK) {
+                data?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { sendText(it) }
+            }
+            return
+        }
         if (requestCode != REQ_SEND_FILES || resultCode != RESULT_OK || data == null) return
         val uris = ArrayList<android.net.Uri>()
         data.clipData?.let { c -> for (k in 0 until c.itemCount) uris.add(c.getItemAt(k).uri) }
@@ -1071,6 +1088,7 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
     }
 
     override fun onApps(items: JSONArray) {
+        launcherApps = (0 until items.length()).map { items.getJSONObject(it).let { o -> o.optInt("id").toString() to o.optString("name") } }
         ui.post {
             if (items.length() == 0) {
                 Toast.makeText(this, R.string.launcher_empty, Toast.LENGTH_LONG).show()
@@ -1267,6 +1285,8 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
             target?.let { prefs.remember(it) }
             lastSentSize = currentSize() // 接続のときに送った大きさ
             sendPowerAndQuality()
+            lostSince = 0L
+            clockTick()
             showMessage(getString(R.string.waiting_video))
         }
     }
@@ -1351,6 +1371,12 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
             }
             showMessage(when (e) {
                 "token" -> getString(R.string.err_token)
+                "blocked" -> getString(R.string.err_blocked)
+                "guest_expired" -> {
+                    target?.let { prefs.forget(it) }
+                    conn?.close()
+                    getString(R.string.err_guest_expired)
+                }
                 "tls" -> getString(R.string.err_tls)
                 else -> e
             })
@@ -1386,7 +1412,12 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
     }
 
     override fun onLost(willRetry: Boolean) {
-        ui.post { showMessage(getString(if (willRetry) R.string.retrying else R.string.disconnected)) }
+        ui.post {
+            if (lostSince == 0L) lostSince = SystemClock.elapsedRealtime()
+            keepLastFrame()
+            cursorView?.moveTo(-1f, -1f)
+            showMessage(getString(if (willRetry) R.string.retrying else R.string.disconnected))
+        }
     }
 
     // ---------- デコーダー ----------
@@ -1395,6 +1426,11 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
         val c = conn ?: return
         framesThisSecond++
         lastFrameAt = SystemClock.elapsedRealtime()
+        if (lostSince != 0L || lastFrameView?.visibility == View.VISIBLE) ui.post {
+            lostSince = 0L
+            hideLastFrame()
+            clockTick()
+        }
         // 遅れ = 今（PC の時計に直したもの） − PC が送った時刻
         val lat = VideoDecoder.nowUs() + c.clockOffsetUs - pcTimeUs
         if (lat in 0..2_000_000) {
@@ -1456,7 +1492,10 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
                 dimmed = true
                 window.attributes = window.attributes.apply { screenBrightness = 0.05f }
             }
-            conn?.post(Protocol.T_STATS, JSONObject().put("fps", fps).put("lat", lat).put("rtt", rtt))
+            if (powerTick % 10 == 0) readBattery()
+            clockTick()
+            conn?.post(Protocol.T_STATS, JSONObject().put("fps", fps).put("lat", lat).put("rtt", rtt)
+                .put("bat", batteryPct).put("chg", batteryCharging))
             checkWeakLink(fps, lat, rtt)
             if (++powerTick % 30 == 1) checkPower()
             ui.postDelayed(this, 1000)
@@ -1500,6 +1539,7 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
         target.setOnTouchListener { v, e ->
             touched()
             touchView = v
+            if (e.actionMasked == MotionEvent.ACTION_DOWN) lastTouchY = e.rawY
             if (isPen(e)) lastPenAt = SystemClock.elapsedRealtime()
             else if (palmFilter(e)) return@setOnTouchListener true
             if (magOn && v === video && !isPen(e)) {
@@ -1518,8 +1558,14 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
                 handlePen(v, e)
                 return@setOnTouchListener true
             }
+            trackVelocity(e)
+            if (threeOn && e.actionMasked == MotionEvent.ACTION_MOVE) {
+                moveThree(e)
+                return@setOnTouchListener true
+            }
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    threeOn = false
                     downX = e.x; downY = e.y; lastX = e.x; lastY = e.y
                     dragging = false; longFired = false; two = false; twoDone = false
                     accX = 0f; accY = 0f
@@ -1527,7 +1573,12 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     ui.removeCallbacks(longPress)
-                    if (e.pointerCount == 2 && !dragging && !longFired && !twoDone) {
+                    if (e.pointerCount == 3 && !dragging && !longFired) {
+                        // 3 本指：タップ・なぞる（割り当てた操作）
+                        two = false
+                        twoDone = true
+                        startThree(e)
+                    } else if (e.pointerCount == 2 && !dragging && !longFired && !twoDone) {
                         two = true
                         twoStart = SystemClock.elapsedRealtime()
                         twoMoved = false
@@ -1580,10 +1631,10 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
                     }
                 }
                 MotionEvent.ACTION_POINTER_UP -> {
+                    if (threeOn) upThree()
                     if (two) {
                         if (!twoMoved && SystemClock.elapsedRealtime() - twoStart < 350) {
-                            if (prefs.haptic) target.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                            sendInput("rclick", twoMidX, twoMidY)
+                            runGesture("tap2", twoMidX, twoMidY)
                         }
                         two = false
                         twoDone = true // 指を全部離すまで、ほかの操作にしない
@@ -1591,6 +1642,8 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
                 }
                 MotionEvent.ACTION_UP -> {
                     ui.removeCallbacks(longPress)
+                    threeOn = false
+                    if (dragging) startFling(v, downX, downY, notchPx)
                     if (!dragging && !longFired && !two && !twoDone) {
                         // 左端の「右」「中」を押していれば、そのボタンのクリックにする
                         sendInput(if (rHeld) "rclick" else if (mHeld) "mclick" else "click", e.x, e.y)
@@ -1607,6 +1660,11 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
             when (e.actionMasked) {
                 MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> sendPen(v, e, "h")
                 MotionEvent.ACTION_HOVER_EXIT -> sendPen(v, e, "x")
+                MotionEvent.ACTION_BUTTON_PRESS -> {
+                    // 浮かせたままペンのボタンを押したとき
+                    val act = penAction(e)
+                    if (act != null) runAction(act, e.x, e.y)
+                }
             }
             true
         }
@@ -1726,10 +1784,20 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
 
     private fun handlePen(v: View, e: MotionEvent) {
         when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> sendPen(v, e, "d")
-            MotionEvent.ACTION_MOVE -> sendPen(v, e, "m")
-            MotionEvent.ACTION_UP -> sendPen(v, e, "u")
-            MotionEvent.ACTION_CANCEL -> sendPen(v, e, "x")
+            MotionEvent.ACTION_DOWN -> {
+                // ペンのボタン・消しゴムに操作を割り当てていれば、線は引かずにその操作をする
+                val act = penAction(e)
+                if (act != null) {
+                    penSuppressed = true
+                    runAction(act, e.x, e.y)
+                } else {
+                    penSuppressed = false
+                    sendPen(v, e, "d")
+                }
+            }
+            MotionEvent.ACTION_MOVE -> if (!penSuppressed) sendPen(v, e, "m")
+            MotionEvent.ACTION_UP -> if (penSuppressed) penSuppressed = false else sendPen(v, e, "u")
+            MotionEvent.ACTION_CANCEL -> if (penSuppressed) penSuppressed = false else sendPen(v, e, "x")
         }
     }
 
@@ -1742,13 +1810,13 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
         val ori = e.getAxisValue(MotionEvent.AXIS_ORIENTATION).toDouble()
         val tx = (tilt * sin(ori)).toInt().coerceIn(-90, 90)
         val ty = (-tilt * cos(ori)).toInt().coerceIn(-90, 90)
-        val barrel = e.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY != 0
-        val eraser = e.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER
+        val barrel = e.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY != 0 && prefs.penBtn1 == "barrel"
+        val eraser = e.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER && prefs.penEraser == "eraser"
         conn?.post(Protocol.T_INPUT, JSONObject()
             .put("k", "pen").put("a", action)
             .put("x", (e.x / w).coerceIn(0f, 1f).toDouble())
             .put("y", (e.y / h).coerceIn(0f, 1f).toDouble())
-            .put("p", e.pressure.coerceIn(0f, 1f).toDouble())
+            .put("p", curvedPressure(e.pressure).coerceIn(0f, 1f).toDouble())
             .put("tx", tx).put("ty", ty)
             .put("b", barrel).put("e", eraser))
     }
@@ -2114,6 +2182,530 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
             .show()
     }
 
+    // ======================================================================
+    // 割り当てた操作（ジェスチャー・ペンのボタン・操作パネル）
+    // ======================================================================
+
+    private fun runAction(id: String, x: Float, y: Float) {
+        when (id) {
+            "none", "barrel", "eraser" -> {}
+            "click", "rclick", "mclick" -> sendInput(id, x, y)
+            "keyboard" -> toggleKeyboard()
+            "menu" -> sideScroll.visibility = if (sideScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            else -> Actions.combo(id)?.let { vks ->
+                val a = JSONArray()
+                vks.forEach { a.put(it) }
+                conn?.post(Protocol.T_INPUT, JSONObject().put("k", "combo").put("vks", a))
+            }
+        }
+    }
+
+    private fun runGesture(name: String, x: Float, y: Float) {
+        if (prefs.haptic) video.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        runAction(prefs.gesture(name), x, y)
+    }
+
+    // ---------- 3 本指（タップ・上下左右になぞる） ----------
+
+    private var threeOn = false
+    private var threeFired = false
+    private var threeStart = 0L
+    private var threeX = 0f
+    private var threeY = 0f
+
+    private fun centroid(e: MotionEvent): Pair<Float, Float> {
+        var sx = 0f; var sy = 0f
+        for (i in 0 until e.pointerCount) { sx += e.getX(i); sy += e.getY(i) }
+        return Pair(sx / e.pointerCount, sy / e.pointerCount)
+    }
+
+    private fun startThree(e: MotionEvent) {
+        threeOn = true
+        threeFired = false
+        threeStart = SystemClock.elapsedRealtime()
+        val (x, y) = centroid(e)
+        threeX = x; threeY = y
+    }
+
+    private fun moveThree(e: MotionEvent) {
+        if (threeFired || e.pointerCount < 3) return
+        val (x, y) = centroid(e)
+        val dx = x - threeX
+        val dy = y - threeY
+        if (maxOf(abs(dx), abs(dy)) < dp(70)) return
+        threeFired = true
+        runGesture(if (abs(dx) > abs(dy)) (if (dx > 0) "swipe3r" else "swipe3l") else (if (dy > 0) "swipe3d" else "swipe3u"), threeX, threeY)
+    }
+
+    private fun upThree() {
+        if (threeOn && !threeFired && SystemClock.elapsedRealtime() - threeStart < 400) {
+            threeFired = true
+            runGesture("tap3", threeX, threeY)
+        }
+    }
+
+    // ---------- 滑るスクロール（指をはじいたあとも少し続く） ----------
+
+    private var velocity: android.view.VelocityTracker? = null
+    private var flingRun: Runnable? = null
+
+    private fun trackVelocity(e: MotionEvent) {
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            stopFling()
+            velocity?.recycle()
+            velocity = android.view.VelocityTracker.obtain()
+        }
+        velocity?.addMovement(e)
+    }
+
+    private fun stopFling() {
+        flingRun?.let { ui.removeCallbacks(it) }
+        flingRun = null
+    }
+
+    private fun startFling(v: View, x: Float, y: Float, notchPx: Float) {
+        val vt = velocity ?: return
+        vt.computeCurrentVelocity(1000)
+        var vx = vt.xVelocity
+        var vy = vt.yVelocity
+        if (!prefs.fling || hypot(vx, vy) < dp(400)) return
+        var accX = 0f
+        var accY = 0f
+        val r = object : Runnable {
+            override fun run() {
+                accY += vy * 0.016f / notchPx * 120f
+                accX += -vx * 0.016f / notchPx * 120f
+                val wy = accY.toInt()
+                val wx = accX.toInt()
+                if (abs(wy) >= 1 || abs(wx) >= 1) {
+                    accY -= wy; accX -= wx
+                    conn?.post(Protocol.T_INPUT, JSONObject()
+                        .put("k", "scroll")
+                        .put("x", (x / v.width).toDouble())
+                        .put("y", (y / v.height).toDouble())
+                        .put("wx", wx).put("wy", wy))
+                }
+                vx *= 0.93f
+                vy *= 0.93f
+                if (hypot(vx, vy) > dp(60)) ui.postDelayed(this, 16) else flingRun = null
+            }
+        }
+        flingRun = r
+        ui.postDelayed(r, 16)
+    }
+
+    // ---------- ペンのボタン・消しゴムの割り当て、筆圧のかかり方 ----------
+
+    private var penSuppressed = false
+
+    /** ペンのボタン・消しゴムに割り当てた操作があれば、その ID */
+    private fun penAction(e: MotionEvent): String? {
+        if (e.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER && prefs.penEraser != "eraser") return prefs.penEraser
+        if (e.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY != 0 && prefs.penBtn1 != "barrel") return prefs.penBtn1
+        if (e.buttonState and MotionEvent.BUTTON_STYLUS_SECONDARY != 0 && prefs.penBtn2 != "none") return prefs.penBtn2
+        return null
+    }
+
+    /** 筆圧のかかり方を変える（1.0 = そのまま） */
+    private fun curvedPressure(p: Float): Float {
+        val g = prefs.penCurve
+        if (abs(g - 1f) < 0.01f) return p
+        return Math.pow(p.coerceIn(0f, 1f).toDouble(), g.toDouble()).toFloat()
+    }
+
+    // ---------- 大きな矢印 ----------
+
+    private var cursorView: CursorView? = null
+
+    override fun onCursor(x: Float, y: Float) {
+        ui.post {
+            val cv = cursorView ?: return@post
+            cv.moveTo(x, y)
+        }
+    }
+
+    private fun layoutOverlaysToVideo() {
+        // 映像と同じ位置・大きさに合わせる
+        val lp = video.layoutParams as FrameLayout.LayoutParams
+        for (v in listOfNotNull(cursorView, lastFrameView)) {
+            val l = v.layoutParams as FrameLayout.LayoutParams
+            if (l.width != lp.width || l.height != lp.height || l.gravity != lp.gravity) {
+                l.width = lp.width; l.height = lp.height; l.gravity = lp.gravity
+                l.leftMargin = lp.leftMargin; l.topMargin = lp.topMargin
+                v.layoutParams = l
+            }
+            v.translationX = video.translationX
+            v.translationY = video.translationY
+        }
+    }
+
+    // ---------- 切れても最後の画面を薄く残す ----------
+
+    private var lastFrameView: android.widget.ImageView? = null
+
+    private fun keepLastFrame() {
+        val iv = lastFrameView ?: return
+        if (!prefs.keepLastFrame || Build.VERSION.SDK_INT < 24 || cfgW <= 0 || video.visibility != View.VISIBLE) return
+        if (iv.visibility == View.VISIBLE) return
+        try {
+            val bmp = android.graphics.Bitmap.createBitmap(cfgW, cfgH, android.graphics.Bitmap.Config.ARGB_8888)
+            android.view.PixelCopy.request(video, bmp, { r ->
+                if (r == android.view.PixelCopy.SUCCESS && SystemClock.elapsedRealtime() - lastFrameAt > 300) {
+                    layoutOverlaysToVideo()
+                    iv.setImageBitmap(bmp)
+                    iv.alpha = 0.45f
+                    iv.visibility = View.VISIBLE
+                }
+            }, ui)
+        } catch (_: Exception) {}
+    }
+
+    private fun hideLastFrame() {
+        lastFrameView?.let {
+            if (it.visibility == View.VISIBLE) {
+                it.visibility = View.GONE
+                it.setImageBitmap(null)
+            }
+        }
+    }
+
+    // ---------- 置き時計（つないでいないとき） ----------
+
+    private var clockView: ClockView? = null
+    private var lostSince = 0L
+
+    private fun clockTick() {
+        val cv = clockView ?: return
+        val off = lostSince != 0L && SystemClock.elapsedRealtime() - lostSince > 8000
+        val show = prefs.clockMode && off
+        if (show && cv.visibility != View.VISIBLE) {
+            cv.note.text = getString(R.string.clock_note, target?.name ?: "PC")
+            cv.visibility = View.VISIBLE
+            hideLastFrame()
+        } else if (!show && cv.visibility == View.VISIBLE) {
+            cv.visibility = View.GONE
+        }
+    }
+
+    // ---------- タッチロック ----------
+
+    private var lockView: LockView? = null
+
+    private fun setTouchLock(on: Boolean) {
+        if (on && lockView == null) {
+            sideScroll.visibility = View.GONE
+            val lv = LockView(this) { setTouchLock(false) }
+            lockView = lv
+            root.addView(lv, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            Toast.makeText(this, R.string.lock_on, Toast.LENGTH_LONG).show()
+        } else if (!on) {
+            lockView?.let { root.removeView(it) }
+            lockView = null
+            Toast.makeText(this, R.string.lock_off, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // ---------- 画面に書き込み ----------
+
+    private var annotView: AnnotView? = null
+    private var annotBar: LinearLayout? = null
+
+    private fun startAnnotate() {
+        if (annotView != null) return
+        sideScroll.visibility = View.GONE
+        val av = AnnotView(this) { j -> conn?.post(Protocol.T_ANNOT, j) }
+        val loc = IntArray(2)
+        video.getLocationInWindow(loc)
+        val rl = IntArray(2)
+        root.getLocationInWindow(rl)
+        av.area = android.graphics.RectF((loc[0] - rl[0]).toFloat(), (loc[1] - rl[1]).toFloat(),
+            (loc[0] - rl[0] + video.width).toFloat(), (loc[1] - rl[1] + video.height).toFloat())
+        annotView = av
+        root.addView(av, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Theme.panelBg)
+        }
+        for (c in listOf("#FF1744", "#FFEA00", "#00E676", "#2979FF", "#FFFFFF")) {
+            bar.addView(View(this).apply {
+                setBackgroundColor(Color.parseColor(c))
+                setOnClickListener { av.penColor = Color.parseColor(c) }
+            }, LinearLayout.LayoutParams(dp(40), dp(40)).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
+        }
+        for ((label, act) in listOf(
+            getString(R.string.annot_thick) to { av.penWidth = if (av.penWidth < 0.006f) 0.009f else 0.004f },
+            getString(R.string.annot_clear) to { av.clear() },
+            getString(R.string.annot_end) to { endAnnotate() },
+        )) {
+            bar.addView(TextView(this).apply {
+                text = label
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                setOnClickListener { act() }
+            })
+        }
+        annotBar = bar
+        root.addView(bar, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        Toast.makeText(this, R.string.annot_on, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun endAnnotate() {
+        annotView?.let { root.removeView(it) }
+        annotBar?.let { root.removeView(it) }
+        annotView = null
+        annotBar = null
+        conn?.post(Protocol.T_ANNOT, JSONObject().put("a", "end"))
+    }
+
+    // ---------- 声で文字入力 ----------
+
+    private fun startVoice() {
+        sideScroll.visibility = View.GONE
+        val i = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT, getString(R.string.voice_prompt))
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(i, REQ_VOICE)
+        } catch (_: Exception) {
+            Toast.makeText(this, R.string.voice_unsupported, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun sendText(text: String) {
+        if (text.isEmpty()) return
+        conn?.post(Protocol.T_INPUT, JSONObject().put("k", "text").put("s", text))
+    }
+
+    // ---------- 操作パネル ----------
+
+    private var panelView: View? = null
+
+    private fun openPanel() {
+        if (panelView != null) return
+        sideScroll.visibility = View.GONE
+        val wrap = FrameLayout(this).apply { setBackgroundColor(Color.rgb(16, 20, 24)); isClickable = true }
+        val scroll = android.widget.ScrollView(this)
+        val grid = android.widget.GridLayout(this).apply {
+            columnCount = maxOf(3, resources.displayMetrics.widthPixels / dp(150))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        scroll.addView(grid)
+        wrap.addView(scroll, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        val cellW = (resources.displayMetrics.widthPixels - dp(16)) / grid.columnCount - dp(8)
+
+        fun tile(label: String, color: Int, onTap: () -> Unit, onLong: (() -> Unit)? = null) {
+            grid.addView(TextView(this).apply {
+                text = label
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                setBackgroundColor(color)
+                setOnClickListener {
+                    if (prefs.haptic) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    onTap()
+                }
+                onLong?.let { f -> setOnLongClickListener { f(); true } }
+            }, android.widget.GridLayout.LayoutParams().apply {
+                width = cellW; height = dp(110)
+                setMargins(dp(4), dp(4), dp(4), dp(4))
+            })
+        }
+
+        fun refresh() {
+            grid.removeAllViews()
+            for (item in prefs.panelItems) {
+                val (label, run) = panelEntry(item) ?: continue
+                tile(label, Theme.active, run) {
+                    android.app.AlertDialog.Builder(this).setMessage(getString(R.string.panel_remove_q, label))
+                        .setPositiveButton(R.string.panel_remove) { _, _ ->
+                            prefs.panelItems = prefs.panelItems.filter { it != item }
+                            openPanelRefresh?.invoke()
+                        }.setNegativeButton(android.R.string.cancel, null).show()
+                }
+            }
+            tile("＋ " + getString(R.string.panel_add), Theme.softButton2, { addPanelItem() })
+            tile("✕ " + getString(R.string.panel_close), Theme.softButton, { closePanel() })
+        }
+        openPanelRefresh = { refresh() }
+        refresh()
+        panelView = wrap
+        root.addView(wrap, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        if (prefs.panelItems.isEmpty()) Toast.makeText(this, R.string.panel_empty, Toast.LENGTH_LONG).show()
+    }
+
+    private var openPanelRefresh: (() -> Unit)? = null
+
+    private fun closePanel() {
+        panelView?.let { root.removeView(it) }
+        panelView = null
+        openPanelRefresh = null
+    }
+
+    /** 操作パネルの 1 つのボタン：表示する名前と、押したときの動き */
+    private fun panelEntry(item: String): Pair<String, () -> Unit>? {
+        val kind = item.substringBefore(':')
+        val v = item.substringAfter(':')
+        val cx = video.width / 2f
+        val cy = video.height / 2f
+        return when (kind) {
+            "s" -> Shortcuts.byId(v)?.let { sc ->
+                getString(sc.label) to {
+                    val a = JSONArray()
+                    sc.vks.forEach { a.put(it) }
+                    conn?.post(Protocol.T_INPUT, JSONObject().put("k", "combo").put("vks", a))
+                    Unit
+                }
+            }
+            "t" -> ("✎ " + (if (v.length > 14) v.take(14) + "…" else v)) to { sendText(v) }
+            "a" -> Actions.label(this, v) to { runAction(v, cx, cy) }
+            "l" -> {
+                val id = v.substringBefore('|')
+                val name = v.substringAfter('|')
+                ("▶ $name") to { conn?.post(Protocol.T_LAUNCH, JSONObject().put("id", id.toIntOrNull() ?: 0)); Unit }
+            }
+            else -> null
+        }
+    }
+
+    private fun addPanelItem() {
+        val items = ArrayList<Pair<String, String>>() // 表示, 保存する値
+        for (sc in Shortcuts.all) items.add(getString(sc.label) to "s:${sc.id}")
+        for (id in Actions.ids.filter { it != "none" }) items.add(Actions.label(this, id) to "a:$id")
+        for (t in prefs.snippets) items.add("✎ $t" to "t:$t")
+        for ((id, name) in launcherApps) items.add("▶ $name" to "l:$id|$name")
+        android.app.AlertDialog.Builder(this)
+            .setTitle(R.string.panel_add)
+            .setItems(items.map { it.first }.toTypedArray()) { _, i ->
+                prefs.panelItems = prefs.panelItems + items[i].second
+                openPanelRefresh?.invoke()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    // ---------- PC を起こす ----------
+
+    private fun wakePc() {
+        sideScroll.visibility = View.GONE
+        val t = target ?: return
+        val macs = prefs.macs(t.pcId)
+        if (macs.isEmpty()) {
+            Toast.makeText(this, R.string.wake_no_mac, Toast.LENGTH_LONG).show()
+            return
+        }
+        WakeOnLan.send(macs, t.hosts + t.wifiHosts)
+        Toast.makeText(this, R.string.wake_sent, Toast.LENGTH_LONG).show()
+    }
+
+    override fun onPcInfo(j: JSONObject) {
+        val t = target ?: return
+        val a = j.optJSONArray("macs") ?: return
+        prefs.setMacs(t.pcId, (0 until a.length()).map { a.getString(it) })
+    }
+
+    // ---------- 設定の配布（PC から） ----------
+
+    override fun onGetSettings() {
+        conn?.post(Protocol.T_SETTINGS, JSONObject().put("settings", SettingsIO.export(this)))
+    }
+
+    override fun onSettings(j: JSONObject) {
+        val v = j.optLong("v")
+        if (v <= prefs.settingsVersion) {
+            conn?.post(Protocol.T_SETTINGS_OK, JSONObject().put("v", v))
+            return
+        }
+        ui.post {
+            if (SettingsIO.import(this, j.optString("settings"))) {
+                prefs.settingsVersion = v
+                conn?.post(Protocol.T_SETTINGS_OK, JSONObject().put("v", v))
+                Toast.makeText(this, R.string.dist_received, Toast.LENGTH_LONG).show()
+                applyLook()
+                buildShortcuts()
+            }
+        }
+    }
+
+    // ---------- あいさつに入れる追加の項目 ----------
+
+    override fun helloExtras(j: JSONObject) {
+        j.put("bigCursor", prefs.bigCursor)
+        j.put("cvd", prefs.cvd)
+        j.put("lowLatency", prefs.lowLatency)
+    }
+
+    // ---------- 文字キーボードで隠れないようにする ----------
+
+    private var imeShift = 0f
+    private var lastTouchY = 0f
+
+    private fun setupImePan() {
+        root.viewTreeObserver.addOnGlobalLayoutListener {
+            val r = android.graphics.Rect()
+            root.getWindowVisibleDisplayFrame(r)
+            val screenH = root.rootView.height
+            val ime = screenH - r.bottom
+            val want = if (ime > screenH * 0.15f && keyboardShown) {
+                // 最後にさわった所（入力している場所のはず）が、キーボードの上に出るまでずらす
+                val visibleBottom = r.bottom - dp(24)
+                maxOf(0f, lastTouchY - visibleBottom)
+            } else 0f
+            if (abs(want - imeShift) > 1f) {
+                imeShift = want
+                video.translationY = -want
+                padView.translationY = -want
+                layoutOverlaysToVideo()
+            }
+        }
+    }
+
+    // ---------- 電池（PC に知らせる・充電しすぎの知らせ） ----------
+
+    private var batteryPct = -1
+    private var batteryCharging = false
+    private var overchargeWarned = false
+
+    private fun readBattery() {
+        val b = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return
+        val level = b.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+        val scale = b.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+        batteryCharging = b.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) != 0
+        batteryPct = if (level >= 0 && scale > 0) level * 100 / scale else -1
+        if (!batteryCharging) overchargeWarned = false
+        if (prefs.overchargeWarn && batteryCharging && batteryPct >= 90 && !overchargeWarned) {
+            overchargeWarned = true
+            android.app.AlertDialog.Builder(this)
+                .setTitle(R.string.overcharge_title)
+                .setMessage(getString(R.string.overcharge_msg, batteryPct))
+                .setPositiveButton(android.R.string.ok, null)
+                .setNeutralButton(R.string.power_never) { _, _ -> prefs.overchargeWarn = false }
+                .show()
+        }
+    }
+
+    // ---------- まとめて準備 ----------
+
+    private fun setupExtras() {
+        lastFrameView = android.widget.ImageView(this).apply {
+            scaleType = android.widget.ImageView.ScaleType.FIT_XY
+            visibility = View.GONE
+        }
+        root.addView(lastFrameView, 1, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
+        cursorView = CursorView(this).apply { scale = prefs.cursorScale.toFloat() }
+        root.addView(cursorView, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
+        clockView = ClockView(this).apply { visibility = View.GONE }
+        root.addView(clockView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        video.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> layoutOverlaysToVideo() }
+        setupImePan()
+        VideoDecoder.dropStale = prefs.lowLatency
+    }
+
+    /** PC のアプリ一覧（操作パネルに置くため。「アプリを開く」を 1 回使うと入る） */
+    private var launcherApps: List<Pair<String, String>> = emptyList()
+
     override fun onDestroy() {
         ui.removeCallbacksAndMessages(null)
         Discovery.stop()
@@ -2141,6 +2733,7 @@ class DisplayActivity : Activity(), Connection.Listener, VideoDecoder.Listener, 
         private const val REQ_SEND_FILES = 7
         private const val REQ_CAM = 8
         private const val REQ_MIC = 9
+        private const val REQ_VOICE = 10
         /** 画面を分けるとき、PC の画面に使う高さ（%） */
         private const val SPLIT = 65
     }

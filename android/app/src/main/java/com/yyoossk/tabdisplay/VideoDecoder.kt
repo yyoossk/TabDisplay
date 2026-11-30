@@ -126,7 +126,16 @@ class VideoDecoder(
         while (running) {
             val c = codec ?: break
             try {
-                val idx = c.dequeueOutputBuffer(info, 20_000)
+                var idx = c.dequeueOutputBuffer(info, 20_000)
+                if (idx >= 0 && dropStale) {
+                    // 遅れ最優先：次の絵がもう出来ていれば、古いほうは表示せずに捨てて新しいほうを出す
+                    while (true) {
+                        val next = c.dequeueOutputBuffer(info, 0)
+                        if (next < 0) break
+                        c.releaseOutputBuffer(idx, false)
+                        idx = next
+                    }
+                }
                 if (idx >= 0) {
                     c.releaseOutputBuffer(idx, true)
                     listener.onFrameRendered(info.presentationTimeUs)
@@ -148,6 +157,8 @@ class VideoDecoder(
 
     companion object {
         private const val TAG = "VideoDecoder"
+        /** 遅れ最優先モード（古い絵を捨てて、いちばん新しい絵だけを出す） */
+        @Volatile var dropStale = false
         const val MIME = "video/avc"
         const val HEVC = "video/hevc"
         private val START = byteArrayOf(0, 0, 0, 1)

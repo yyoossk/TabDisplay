@@ -66,11 +66,18 @@ class MainActivity : Activity() {
         refreshRecent()
         Discovery.start(this)
         Discovery.addListener(onFound)
+        // PC の「タブレットを呼ぶ」を待つ
+        caller = CallListener(this) { pcId ->
+            val t = prefs.recent().firstOrNull { it.pcId == pcId } ?: return@CallListener
+            runOnUiThread { if (!isFinishing) open(t) }
+        }.also { it.start() }
     }
 
     override fun onPause() {
         Discovery.removeListener(onFound)
         Discovery.stop()
+        caller?.stop()
+        caller = null
         super.onPause()
     }
 
@@ -116,6 +123,16 @@ class MainActivity : Activity() {
 
         col.addView(body(getString(R.string.gestures)))
         col.addView(body(getString(R.string.buttons_help)))
+        val helpRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        helpRow.addView(Button(this).apply {
+            setText(R.string.help_menu)
+            setOnClickListener { showHelp() }
+        })
+        helpRow.addView(Button(this).apply {
+            setText(R.string.practice_menu)
+            setOnClickListener { startActivity(Intent(this@MainActivity, PracticeActivity::class.java)) }
+        })
+        col.addView(helpRow)
 
         col.addView(Button(this).apply {
             setText(R.string.sender_open)
@@ -128,6 +145,14 @@ class MainActivity : Activity() {
         col.addView(recentBox)
 
         col.addView(title(R.string.settings_title))
+        col.addView(CheckBox(this).apply {
+            setText(R.string.simple_view)
+            isChecked = prefs.simpleView
+            setOnCheckedChangeListener { _, b -> prefs.simpleView = b; applySimple() }
+        })
+        simpleNote = body(getString(R.string.simple_note))
+        col.addView(simpleNote)
+        advStart = col.childCount
         col.addView(CheckBox(this).apply {
             setText(R.string.opt_stats)
             isChecked = prefs.showStats
@@ -238,6 +263,83 @@ class MainActivity : Activity() {
         slider(R.string.opt_warmth, prefs.warmth, 100, { "$it%" }, { prefs.warmth = it })
         slider(R.string.opt_contrast, prefs.contrast - 50, 100, { "${it + 50}%" }, { prefs.contrast = it + 50 })
 
+        // ペン：筆圧のかかり方（0.4〜2.5 倍。まん中が そのまま）
+        col.addView(title(R.string.pen_title))
+        slider(R.string.opt_pen_curve, ((prefs.penCurve - 0.4f) / 2.1f * 100).toInt().coerceIn(0, 100), 100,
+            { p -> val g = 0.4f + p / 100f * 2.1f
+                when {
+                    g < 0.9f -> getString(R.string.pen_curve_soft)
+                    g > 1.1f -> getString(R.string.pen_curve_hard)
+                    else -> getString(R.string.pen_curve_normal)
+                } },
+            { p -> val g = 0.4f + p / 100f * 2.1f; prefs.penCurve = if (g in 0.9f..1.1f) 1f else g })
+        fun picker(label: Int, ids: List<String>, get: () -> String, set: (String) -> Unit) {
+            col.addView(Button(this).apply {
+                fun show() { text = getString(label) + "：" + Actions.label(this@MainActivity, get()) }
+                show()
+                isAllCaps = false
+                setOnClickListener {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle(label)
+                        .setSingleChoiceItems(ids.map { Actions.label(this@MainActivity, it) }.toTypedArray(), ids.indexOf(get())) { d, i ->
+                            set(ids[i]); show(); d.dismiss()
+                        }.show()
+                }
+            })
+        }
+        picker(R.string.pen_btn1, Actions.penBtnIds, { prefs.penBtn1 }, { prefs.penBtn1 = it })
+        picker(R.string.pen_btn2, Actions.ids, { prefs.penBtn2 }, { prefs.penBtn2 = it })
+        picker(R.string.pen_eraser, Actions.penEraserIds, { prefs.penEraser }, { prefs.penEraser = it })
+
+        // ジェスチャーの割り当て
+        col.addView(title(R.string.gestures_title))
+        for ((name, label) in Actions.gestures) picker(label, Actions.ids, { prefs.gesture(name) }, { prefs.setGesture(name, it) })
+        col.addView(CheckBox(this).apply {
+            setText(R.string.opt_fling)
+            isChecked = prefs.fling
+            setOnCheckedChangeListener { _, b -> prefs.fling = b }
+        })
+
+        // 見やすさ
+        col.addView(title(R.string.view_title))
+        col.addView(CheckBox(this).apply {
+            setText(R.string.opt_big_cursor)
+            isChecked = prefs.bigCursor
+            setOnCheckedChangeListener { _, b -> prefs.bigCursor = b }
+        })
+        slider(R.string.opt_cursor_size, prefs.cursorScale - 2, 4, { "${it + 2}×" }, { prefs.cursorScale = it + 2 })
+        col.addView(body(getString(R.string.opt_cvd)))
+        val cvdGroup = RadioGroup(this)
+        listOf(R.string.cvd_none, R.string.cvd_protan, R.string.cvd_deutan, R.string.cvd_tritan).forEachIndexed { i, label ->
+            cvdGroup.addView(RadioButton(this).apply {
+                id = View.generateViewId()
+                setText(label)
+                isChecked = prefs.cvd == i
+                setOnCheckedChangeListener { _, b -> if (b) prefs.cvd = i }
+            })
+        }
+        col.addView(cvdGroup)
+        col.addView(CheckBox(this).apply {
+            setText(R.string.opt_low_latency)
+            isChecked = prefs.lowLatency
+            setOnCheckedChangeListener { _, b -> prefs.lowLatency = b }
+        })
+        col.addView(CheckBox(this).apply {
+            setText(R.string.opt_keep_last)
+            isChecked = prefs.keepLastFrame
+            setOnCheckedChangeListener { _, b -> prefs.keepLastFrame = b }
+        })
+        col.addView(CheckBox(this).apply {
+            setText(R.string.opt_clock)
+            isChecked = prefs.clockMode
+            setOnCheckedChangeListener { _, b -> prefs.clockMode = b }
+        })
+        col.addView(CheckBox(this).apply {
+            setText(R.string.opt_overcharge)
+            isChecked = prefs.overchargeWarn
+            setOnCheckedChangeListener { _, b -> prefs.overchargeWarn = b }
+        })
+
         col.addView(body(getString(R.string.opt_quality)))
         val group = RadioGroup(this)
         listOf(100 to R.string.quality_full, 75 to R.string.quality_75, 50 to R.string.quality_50).forEach { (q, label) ->
@@ -310,6 +412,9 @@ class MainActivity : Activity() {
             })
         })
 
+        advEnd = col.childCount
+        settingsCol = col
+        applySimple()
         col.addView(title(R.string.notes_title))
         col.addView(body(getString(R.string.notes)).apply { alpha = 0.75f })
 
@@ -333,6 +438,10 @@ class MainActivity : Activity() {
                 isAllCaps = false
                 setOnClickListener { open(t) }
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(Button(this).apply {
+                text = "⋯"
+                setOnClickListener { targetMenu(t) }
+            })
             row.addView(Button(this).apply {
                 setText(R.string.forget)
                 setOnClickListener { prefs.forget(t); refreshRecent() }
@@ -408,6 +517,10 @@ class MainActivity : Activity() {
             }
             .setNeutralButton(R.string.guide_about) { _, _ -> startActivity(Intent(Settings.ACTION_DEVICE_INFO_SETTINGS)) }
             .setNegativeButton(R.string.guide_close, null)
+            .setOnDismissListener {
+                // 初めてのときは、続けてジェスチャーの練習
+                if (!prefs.practiced) startActivity(Intent(this, PracticeActivity::class.java))
+            }
             .show()
     }
 
@@ -486,6 +599,82 @@ class MainActivity : Activity() {
         }
         prefs.remember(t)
         open(t)
+    }
+
+    private var caller: CallListener? = null
+    private var settingsCol: LinearLayout? = null
+    private var simpleNote: TextView? = null
+    private var advStart = 0
+    private var advEnd = 0
+
+    /** かんたん表示：細かい設定を隠す */
+    private fun applySimple() {
+        val col = settingsCol ?: return
+        val hide = prefs.simpleView
+        for (i in advStart until minOf(advEnd, col.childCount)) col.getChildAt(i).visibility = if (hide) View.GONE else View.VISIBLE
+        simpleNote?.visibility = if (hide) View.VISIBLE else View.GONE
+    }
+
+    /** 困ったとき：よくある困りごとと直し方 */
+    private fun showHelp() {
+        val qs = arrayOf(R.string.help_q1, R.string.help_q2, R.string.help_q3, R.string.help_q4,
+            R.string.help_q5, R.string.help_q6, R.string.help_q7, R.string.help_q8)
+        val ans = arrayOf(R.string.help_a1, R.string.help_a2, R.string.help_a3, R.string.help_a4,
+            R.string.help_a5, R.string.help_a6, R.string.help_a7, R.string.help_a8)
+        AlertDialog.Builder(this)
+            .setTitle(R.string.help_menu)
+            .setItems(qs.map { getString(it) }.toTypedArray()) { _, i ->
+                AlertDialog.Builder(this).setTitle(qs[i]).setMessage(ans[i])
+                    .setPositiveButton(android.R.string.ok) { _, _ -> showHelp() }
+                    .show()
+            }
+            .setNegativeButton(R.string.guide_close, null)
+            .show()
+    }
+
+    /** 前につないだ PC のメニュー：ホーム画面に置く・PC を起こす */
+    private fun targetMenu(t: Target) {
+        AlertDialog.Builder(this)
+            .setTitle(t.name)
+            .setItems(arrayOf(getString(R.string.home_shortcut), getString(R.string.wake_menu))) { _, i ->
+                when (i) {
+                    0 -> pinShortcut(t)
+                    1 -> {
+                        val macs = prefs.macs(t.pcId)
+                        if (macs.isEmpty()) Toast.makeText(this, R.string.wake_no_mac, Toast.LENGTH_LONG).show()
+                        else {
+                            WakeOnLan.send(macs, t.hosts)
+                            Toast.makeText(this, R.string.wake_sent, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+            .show()
+    }
+
+    /** ホーム画面に「この PC につなぐ」アイコンを置く */
+    private fun pinShortcut(t: Target) {
+        val intent = t.putInto(Intent(this, DisplayActivity::class.java)).setAction(Intent.ACTION_VIEW)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            val sm = getSystemService(android.content.pm.ShortcutManager::class.java)
+            if (sm != null && sm.isRequestPinShortcutSupported) {
+                val info = android.content.pm.ShortcutInfo.Builder(this, "pc_" + t.pcId)
+                    .setShortLabel(t.name.take(20))
+                    .setIcon(android.graphics.drawable.Icon.createWithResource(this, R.mipmap.ic_launcher))
+                    .setIntent(intent)
+                    .build()
+                sm.requestPinShortcut(info, null)
+                return
+            }
+        }
+        @Suppress("DEPRECATION")
+        val add = Intent("com.android.launcher.action.INSTALL_SHORTCUT")
+            .putExtra(Intent.EXTRA_SHORTCUT_INTENT, intent)
+            .putExtra(Intent.EXTRA_SHORTCUT_NAME, t.name)
+            .putExtra(Intent.EXTRA_SHORTCUT_ICON_RESOURCE, Intent.ShortcutIconResource.fromContext(this, R.mipmap.ic_launcher))
+        sendBroadcast(add)
+        Toast.makeText(this, R.string.home_shortcut_done, Toast.LENGTH_LONG).show()
     }
 
     private fun title(res: Int) = TextView(this).apply {

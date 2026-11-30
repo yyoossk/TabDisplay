@@ -64,5 +64,7 @@ dependencies {
     implementation("com.journeyapps:zxing-android-embedded:4.3.0") { isTransitive = false }
     implementation("com.google.zxing:core:3.3.0")
     // 自動テスト（GitHub でビルドするたびに動く）
+    // 手書きの字を見分ける（Google ML Kit。言葉の辞書ははじめて使うときにダウンロード）
+    implementation("com.google.mlkit:digital-ink-recognition:18.1.0")
     testImplementation("junit:junit:4.13.2")
 }

@@ -52,6 +52,16 @@ class Connection(
         fun onSleep(on: Boolean)
         /** 動作チェックの答え */
         fun onCheck(j: JSONObject) {}
+        /** PC の名前・LAN のアドレス（PC を起こすため） */
+        fun onPcInfo(j: JSONObject) {}
+        /** PC が「設定を送って」と言ってきた */
+        fun onGetSettings() {}
+        /** PC が設定を配ってきた */
+        fun onSettings(j: JSONObject) {}
+        /** 大きな矢印の位置 */
+        fun onCursor(x: Float, y: Float) {}
+        /** あいさつに入れる追加の項目 */
+        fun helloExtras(j: JSONObject) {}
         fun wantsNotify(): Boolean
         fun pin(): String
         /** 前に落ちたときの記録（あれば一度だけ） */
@@ -152,10 +162,42 @@ class Connection(
     /** Wi-Fi で見つかった今の IP → 前にうまくいった IP → QR の IP の順に試す */
     private fun orderedHosts(): List<String> {
         val list = ArrayList<String>()
-        if (!target.usb) Discovery.get(target.pcId)?.let { list.add(it.host) }
-        lastGoodHost?.let { list.add(it) }
-        list.addAll(target.hosts)
-        return list.distinct()
+        if (target.usb) {
+            // USB が先。抜いたときは同じ PC を Wi-Fi で探して、そのまま続ける
+            list.addAll(target.hosts)
+            Discovery.get(target.pcId)?.let { list.add(it.host) }
+            lastGoodHost?.let { list.add(it) }
+            list.addAll(target.wifiHosts)
+        } else {
+            Discovery.get(target.pcId)?.let { list.add(it.host) }
+            lastGoodHost?.let { list.add(it) }
+            list.addAll(target.hosts)
+        }
+        val all = list.distinct()
+        if (all.size <= 1) return all
+        // つながるまでを短く：全部に同時にためしにつなぎ、先に返事があったところから始める
+        val first = fastest(all) ?: return all
+        return listOf(first) + all.filter { it != first }
+    }
+
+    private fun fastest(hosts: List<String>): String? {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val winner = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val socks = java.util.Collections.synchronizedList(ArrayList<Socket>())
+        for (h in hosts) {
+            Thread {
+                val s = Socket()
+                socks.add(s)
+                try {
+                    s.connect(InetSocketAddress(h, target.port), 1500)
+                    if (winner.compareAndSet(null, h)) latch.countDown()
+                } catch (_: Exception) {
+                } finally { try { s.close() } catch (_: Exception) {} }
+            }.apply { isDaemon = true }.start()
+        }
+        try { latch.await(1600, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+        synchronized(socks) { socks.forEach { try { it.close() } catch (_: Exception) {} } }
+        return winner.get()
     }
 
     @Throws(IOException::class)
@@ -218,6 +260,13 @@ class Connection(
                 Protocol.P_APPS -> listener.onApps(JSONObject(String(m.data, Charsets.UTF_8)).optJSONArray("items") ?: org.json.JSONArray())
                 Protocol.P_SLEEP -> listener.onSleep(JSONObject(String(m.data, Charsets.UTF_8)).optBoolean("on"))
                 Protocol.P_CHECK -> listener.onCheck(JSONObject(String(m.data, Charsets.UTF_8)))
+                Protocol.P_PCINFO -> listener.onPcInfo(JSONObject(String(m.data, Charsets.UTF_8)))
+                Protocol.P_GETSET -> listener.onGetSettings()
+                Protocol.P_SETTINGS -> listener.onSettings(JSONObject(String(m.data, Charsets.UTF_8)))
+                Protocol.P_CURSOR -> {
+                    val j = JSONObject(String(m.data, Charsets.UTF_8))
+                    listener.onCursor(j.optDouble("x", -1.0).toFloat(), j.optDouble("y", -1.0).toFloat())
+                }
                 Protocol.P_NOTIFY -> {
                     val j = JSONObject(String(m.data, Charsets.UTF_8))
                     listener.onNotify(j.optString("app"), j.optString("title"), j.optString("body"))
@@ -266,6 +315,7 @@ class Connection(
         j.put("sdk", Build.VERSION.SDK_INT)
         j.put("ver", Protocol.VERSION)
         j.put("app", BuildConfigCompat.versionCode)
+        listener.helloExtras(j)
         send(Protocol.T_HELLO, j)
     }
 

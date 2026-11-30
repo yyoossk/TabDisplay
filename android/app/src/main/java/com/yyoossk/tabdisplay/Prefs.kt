@@ -19,6 +19,8 @@ data class Target(
     val fp: String = "",
     /** PIN（USB の「接続する」のときだけ PC が渡す） */
     val pin: String = "",
+    /** USB でつないでいるとき、抜けたら試す Wi-Fi の IP（前に Wi-Fi でつないだもの） */
+    val wifiHosts: List<String> = emptyList(),
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("name", name)
@@ -244,6 +246,90 @@ class Prefs(ctx: Context) {
         set(v) = sp.edit().putBoolean("haptic", v).apply()
 
     /** Wi-Fi でつないだ PC（新しい順・最大 5 台）。USB は毎回 PC から起動されるので覚えない */
+    private fun b(k: String, d: Boolean) = sp.getBoolean(k, d)
+    private fun setB(k: String, v: Boolean) = sp.edit().putBoolean(k, v).apply()
+
+    /** 筆圧のかかり方（1.0 = そのまま。小さいほど軽い筆圧で濃く、大きいほど強く押したときだけ濃く） */
+    var penCurve: Float
+        get() = sp.getFloat("pen_curve", 1f)
+        set(v) = sp.edit().putFloat("pen_curve", v).apply()
+
+    /** ペンのボタン・消しゴムの割り当て（Actions の ID。"barrel" / "eraser" は Windows のペンの働きのまま） */
+    var penBtn1: String
+        get() = sp.getString("pen_btn1", "barrel") ?: "barrel"
+        set(v) = sp.edit().putString("pen_btn1", v).apply()
+    var penBtn2: String
+        get() = sp.getString("pen_btn2", "mclick") ?: "mclick"
+        set(v) = sp.edit().putString("pen_btn2", v).apply()
+    var penEraser: String
+        get() = sp.getString("pen_eraser", "eraser") ?: "eraser"
+        set(v) = sp.edit().putString("pen_eraser", v).apply()
+
+    /** ジェスチャーの割り当て（tap2 / tap3 / swipe3u / swipe3d / swipe3l / swipe3r） */
+    fun gesture(name: String): String = sp.getString("gesture_$name", Actions.defaultFor(name)) ?: Actions.defaultFor(name)
+    fun setGesture(name: String, id: String) = sp.edit().putString("gesture_$name", id).apply()
+
+    var bigCursor: Boolean
+        get() = b("big_cursor", false)
+        set(v) = setB("big_cursor", v)
+    /** 大きな矢印の大きさ（倍） */
+    var cursorScale: Int
+        get() = sp.getInt("cursor_scale", 3)
+        set(v) = sp.edit().putInt("cursor_scale", v).apply()
+    /** 色の見分けを助ける（0 なし / 1 赤 / 2 緑 / 3 青） */
+    var cvd: Int
+        get() = sp.getInt("cvd", 0)
+        set(v) = sp.edit().putInt("cvd", v).apply()
+    var lowLatency: Boolean
+        get() = b("low_latency", false)
+        set(v) = setB("low_latency", v)
+    /** 指をはじいたあとも少しスクロールが続く */
+    var fling: Boolean
+        get() = b("fling", true)
+        set(v) = setB("fling", v)
+    /** つないでいないときは時計を出す */
+    var clockMode: Boolean
+        get() = b("clock_mode", true)
+        set(v) = setB("clock_mode", v)
+    /** 切れたとき最後の画面を薄く残す */
+    var keepLastFrame: Boolean
+        get() = b("keep_last", true)
+        set(v) = setB("keep_last", v)
+    /** 充電しすぎの知らせ */
+    var overchargeWarn: Boolean
+        get() = b("overcharge", true)
+        set(v) = setB("overcharge", v)
+    /** かんたん表示 */
+    var simpleView: Boolean
+        get() = b("simple_view", false)
+        set(v) = setB("simple_view", v)
+    /** ジェスチャーの練習をした */
+    var practiced: Boolean
+        get() = b("practiced", false)
+        set(v) = setB("practiced", v)
+    /** PC から配られた設定の版 */
+    var settingsVersion: Long
+        get() = sp.getLong("settings_v", 0L)
+        set(v) = sp.edit().putLong("settings_v", v).apply()
+
+    /** 操作パネルのボタン（"s:ショートカット" / "t:文字" / "a:操作" / "l:アプリID|名前"） */
+    var panelItems: List<String>
+        get() = try {
+            val a = JSONArray(sp.getString("panel", "[]"))
+            (0 until a.length()).map { a.getString(it) }
+        } catch (_: Exception) { emptyList() }
+        set(v) = sp.edit().putString("panel", JSONArray(v).toString()).apply()
+
+    /** PC の LAN のアドレス（PC を起こすため。PC ごと） */
+    fun macs(pcId: String): List<String> = try {
+        val a = JSONArray(sp.getString("macs_$pcId", "[]"))
+        (0 until a.length()).map { a.getString(it) }
+    } catch (_: Exception) { emptyList() }
+    fun setMacs(pcId: String, macs: List<String>) = sp.edit().putString("macs_$pcId", JSONArray(macs).toString()).apply()
+
+    /** 同じ PC に前に Wi-Fi でつないだときの IP（USB を抜いたときに試す） */
+    fun wifiHostsFor(token: String): List<String> = recent().filter { it.token == token && !it.usb }.flatMap { it.hosts }
+
     fun recent(): List<Target> {
         val a = try { JSONArray(sp.getString("recent", "[]")) } catch (_: Exception) { JSONArray() }
         return (0 until a.length()).mapNotNull {

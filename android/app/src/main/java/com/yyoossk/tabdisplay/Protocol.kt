@@ -38,6 +38,9 @@ object Protocol {
     const val T_LAUNCH = 38     // JSON: id
     const val T_CRASH = 39      // JSON: text, build, android, device（前に落ちたときの原因）
     const val T_CHECK = 50      // JSON: step（動作チェック）
+    const val T_SETTINGS = 52   // JSON: settings（このタブレットの設定。PC が配るため）
+    const val T_SETTINGS_OK = 53 // JSON: v（配られた設定を入れた）
+    const val T_ANNOT = 54      // JSON: a（stroke / clear / end）, pts, c, w（画面に書き込み）
 
     // PC → タブレット
     const val P_CONFIG = 10    // JSON: w, h, fps, sps, pps（base64）, name
@@ -58,6 +61,10 @@ object Protocol {
     const val P_APPS = 45      // JSON: items[{id, name, icon(base64 PNG)}]
     const val P_SLEEP = 46     // JSON: on（PC が使われていない：画面を消す）
     const val P_CHECK = 51     // JSON: step, ok, audio, video（動作チェックの答え）
+    const val P_PCINFO = 55    // JSON: name, macs（PC を起こすため）
+    const val P_GETSET = 56    // 設定を送ってほしい
+    const val P_SETTINGS = 57  // JSON: v, settings（PC が配る設定）
+    const val P_CURSOR = 58    // JSON: x, y（大きな矢印の位置。-1 は画面の外）
 
     /** PC が Wi-Fi に出す「ここにいます」の知らせ（UDP ブロードキャスト） */
     const val DISCOVERY_PORT = 38501

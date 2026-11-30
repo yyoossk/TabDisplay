@@ -48,7 +48,7 @@ object CrashLog {
 
 /** 設定の書き出し・読み込み（この端末の ID は移さない） */
 object SettingsIO {
-    private val skip = setOf("id", "upd_last", "guided")
+    private val skip = setOf("id", "upd_last", "guided", "settings_v", "practiced")
 
     fun export(ctx: Context): String {
         val sp = ctx.getSharedPreferences("tabdisplay", Context.MODE_PRIVATE)
