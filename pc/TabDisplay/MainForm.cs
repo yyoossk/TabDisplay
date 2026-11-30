@@ -357,11 +357,12 @@ public sealed class MainForm : Form
 
         p = tOther;
         var lang = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 160 };
-        lang.Items.AddRange(new object[] { L.T("lang_system"), "日本語", "English" });
-        lang.SelectedIndex = _s.Language switch { "ja" => 1, "en" => 2, _ => 0 };
+        lang.Items.Add(L.T("lang_system"));
+        foreach (var (_, name) in L.Languages) lang.Items.Add(name);
+        lang.SelectedIndex = Math.Max(0, Array.FindIndex(L.Languages, l => l.code == _s.Language) + 1);
         lang.SelectedIndexChanged += (_, _) =>
         {
-            _s.Language = lang.SelectedIndex switch { 1 => "ja", 2 => "en", _ => "" };
+            _s.Language = lang.SelectedIndex <= 0 ? "" : L.Languages[lang.SelectedIndex - 1].code;
             _s.Save();
             MessageBox.Show(this, L.T("lang_restart"), Text);
         };

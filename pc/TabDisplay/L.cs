@@ -2,23 +2,49 @@ using System.Globalization;
 
 namespace TabDisplay;
 
-/// <summary>画面の文字。既定はシステムの言語（日本語以外は英語）</summary>
+/// <summary>画面の文字。既定は Windows の表示言語（対応していない言葉は英語）</summary>
 public static class L
 {
     public static string Lang { get; private set; } = "en";
 
+    /// <summary>選べる言葉（設定の値, 表示名）。日本語・英語以外は lang\*.json（埋め込み）から読む</summary>
+    public static readonly (string code, string name)[] Languages =
+    {
+        ("ja", "日本語"), ("en", "English"), ("zh-CN", "简体中文"), ("zh-TW", "繁體中文"), ("ko", "한국어"),
+        ("es", "Español"), ("fr", "Français"), ("de", "Deutsch"), ("pt", "Português"),
+    };
+
+    private static Dictionary<string, string>? _extra;
+
     public static void Init(string setting)
     {
-        Lang = setting switch
+        Lang = setting.Length > 0 && Languages.Any(l => l.code == setting) ? setting : FromSystem();
+        _extra = null;
+        if (Lang != "ja" && Lang != "en")
         {
-            "ja" => "ja",
-            "en" => "en",
-            _ => CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ja" ? "ja" : "en",
-        };
+            try
+            {
+                using var st = typeof(L).Assembly.GetManifestResourceStream("lang." + Lang + ".json");
+                if (st != null) _extra = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(st);
+            }
+            catch { }
+            if (_extra == null) Lang = "en";
+        }
+    }
+
+    /// <summary>Windows の表示言語から選ぶ（ない言葉は英語）</summary>
+    private static string FromSystem()
+    {
+        var c = CultureInfo.CurrentUICulture;
+        if (c.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase))
+            return c.Name.Contains("TW") || c.Name.Contains("HK") || c.Name.Contains("MO") || c.Name.Contains("Hant") ? "zh-TW" : "zh-CN";
+        var two = c.TwoLetterISOLanguageName;
+        return Languages.Any(l => l.code == two) ? two : "en";
     }
 
     public static string T(string key)
     {
+        if (_extra != null && _extra.TryGetValue(key, out var x)) return x;
         var table = Lang == "ja" ? Ja : En;
         if (table.TryGetValue(key, out var s)) return s;
         return En.TryGetValue(key, out var e) ? e : key;
